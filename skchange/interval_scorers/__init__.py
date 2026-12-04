@@ -18,6 +18,11 @@ from skchange.interval_scorers._change_scores.continuous_linear_trend_score impo
 )
 from skchange.interval_scorers._change_scores.cusum import CUSUM
 from skchange.interval_scorers._change_scores.esac_score import ESACScore
+from skchange.interval_scorers._change_scores.l1_trend_score import (
+    L1TrendScore,
+    refine_l1_trend_split,
+    refine_seeded_changepoints,
+)
 from skchange.interval_scorers._change_scores.multivariate_gaussian_score import (  # noqa: E501
     MultivariateGaussianScore,
 )
@@ -80,6 +85,7 @@ __all__ = [
     "GaussianSaving",
     "L1Cost",
     "L1Saving",
+    "L1TrendScore",
     "L2Cost",
     "L2Saving",
     "L2TransientScore",
@@ -104,4 +110,6 @@ __all__ = [
     "is_penalised_score",
     "is_saving",
     "is_transient_score",
+    "refine_l1_trend_split",
+    "refine_seeded_changepoints",
 ]

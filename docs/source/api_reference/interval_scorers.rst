@@ -60,8 +60,25 @@ intervals. :class:`CostChangeScore` adapts any cost into a change score.
     CostChangeScore
     CUSUM
     ESACScore
+    L1TrendScore
     MultivariateGaussianScore
     RankScore
+
+Refinement of change locations
+------------------------------
+The split with the largest score in an interval can be a biased estimate of the
+location of a change. These functions relocate the changes selected by a
+detector, using the more accurate and more expensive localisation of
+:class:`L1TrendScore`.
+
+.. currentmodule:: skchange.interval_scorers
+
+.. autosummary::
+    :toctree: auto_generated/
+    :template: functions.rst
+
+    refine_l1_trend_split
+    refine_seeded_changepoints
 
 Savings
 -------

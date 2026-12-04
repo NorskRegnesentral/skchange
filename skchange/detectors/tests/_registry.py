@@ -13,6 +13,7 @@ from skchange.interval_scorers import (
     CostTransientScore,
     GaussianCost,
     L1Saving,
+    L1TrendScore,
     L2Cost,
     is_change_score,
     is_cost,
@@ -77,7 +78,14 @@ _SEEDED_BINSEG_INSTANCES = [
     SeededBinarySegmentation(agg="max"),
     SeededBinarySegmentation(growth_factor=2.0),
     *[
-        SeededBinarySegmentation(change_score=scorer)
+        SeededBinarySegmentation(
+            change_score=scorer,
+            # The largest rank score of L1TrendScore is a biased location of a strong
+            # change, so greedy selection can report one change twice.
+            selection_method=(
+                "narrowest" if isinstance(scorer, L1TrendScore) else "greedy"
+            ),
+        )
         for scorer in INTERVAL_SCORER_TEST_INSTANCES
         if is_change_score(scorer)
     ],
