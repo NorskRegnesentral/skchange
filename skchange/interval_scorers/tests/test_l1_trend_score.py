@@ -1,4 +1,4 @@
-"""Tests for the L1TrendScore, on synthetic data only."""
+"""Tests for the L1RankTrendScore, on synthetic data only."""
 
 import numpy as np
 import pytest
@@ -7,14 +7,15 @@ from scipy.optimize import linprog
 from skchange.detectors import SeededBinarySegmentation
 from skchange.interval_scorers import (
     ContinuousLinearTrendScore,
-    L1TrendScore,
-    refine_l1_trend_split,
+    L1RankTrendScore,
+    refine_laplace_trend_split,
     refine_seeded_changepoints,
 )
 from skchange.interval_scorers._change_scores import l1_trend_score as l1_module
 from skchange.interval_scorers._change_scores.l1_trend_score import (
     _lad_dual_signs,
 )
+from skchange.utils._numba import numba_available
 
 
 def _all_splits_specs(intervals, min_size=1):
@@ -44,7 +45,7 @@ def _lad_sad(times, y):
 
 
 def _score(X, specs, **kwargs):
-    scorer = L1TrendScore(**kwargs).fit(X)
+    scorer = L1RankTrendScore(**kwargs).fit(X)
     return scorer.evaluate(scorer.precompute(X), specs)
 
 
@@ -62,6 +63,68 @@ def test_dual_signs_are_residual_signs_of_the_lad_fit(n):
     # Strong duality: the dual objective is the minimal sum of absolute deviations.
     np.testing.assert_allclose(y @ d, _lad_sad(times, y), rtol=1e-7, atol=1e-7)
     assert np.sum(np.abs(d) < 1.0 - 1e-7) <= 2
+
+
+def _tied_series(kind, n, rng):
+    times = np.arange(n, dtype=float)
+    if kind == "continuous":
+        return times, 0.3 * times + rng.laplace(size=n)
+    if kind == "rounded":
+        return times, np.round(2.0 * rng.laplace(size=n))
+    # Half of the points lie exactly on a line, the rest are noise around it.
+    y = 3.0 + 2.0 * times + 3.0 * rng.laplace(size=n)
+    on_line = rng.random(n) < 0.5
+    y[on_line] = 3.0 + 2.0 * times[on_line]
+    return times, y
+
+
+@pytest.mark.parametrize("use_kernel", [True, False])
+@pytest.mark.parametrize("kind", ["continuous", "rounded", "half_on_line"])
+def test_null_fit_dual_is_a_valid_optimal_dual_also_with_ties(
+    kind, use_kernel, monkeypatch
+):
+    monkeypatch.setattr(l1_module, "numba_available", use_kernel)
+    rng = np.random.default_rng(11)
+    for _ in range(10):
+        times, y = _tied_series(kind, 60, rng)
+        d = _lad_dual_signs(y, times)
+
+        design = np.column_stack([np.ones(y.size), times])
+        assert np.all(np.abs(d) <= 1.0 + 1e-9)
+        np.testing.assert_allclose(design.T @ d, 0.0, atol=1e-7 * times.max())
+        np.testing.assert_allclose(y @ d, _lad_sad(times, y), rtol=1e-7, atol=1e-7)
+
+
+@pytest.mark.skipif(not numba_available, reason="the pivot kernel needs numba")
+def test_null_fit_kernel_matches_the_linear_program_and_skips_it(monkeypatch):
+    rng = np.random.default_rng(12)
+    cases = []
+    for n in (4, 20, 150):
+        times = np.sort(rng.uniform(-1, 1, size=n))
+        cases.append((times, rng.laplace(size=n) + times))
+    expected = [
+        l1_module._lad_dual(y, np.column_stack([np.ones(y.size), t])) for t, y in cases
+    ]
+
+    def fail(*args, **kwargs):
+        raise AssertionError("The linear program must not be solved without ties.")
+
+    monkeypatch.setattr(l1_module, "_lad_dual", fail)
+    for (times, y), (d_lp, sad_lp) in zip(cases, expected):
+        d, sad = l1_module._lad_null_fit(y, times)
+        np.testing.assert_allclose(d, d_lp, atol=1e-9)
+        np.testing.assert_allclose(sad, sad_lp, rtol=1e-9)
+
+
+def test_null_fit_with_repeated_time_stamps_falls_back_to_the_linear_program():
+    rng = np.random.default_rng(13)
+    times = np.repeat(np.arange(10, dtype=float), 3)
+    y = rng.laplace(size=times.size)
+
+    d, sad = l1_module._lad_null_fit(y, times)
+
+    np.testing.assert_allclose(y @ d, sad, rtol=1e-9)
+    np.testing.assert_allclose(sad, _lad_sad(times, y), rtol=1e-7)
 
 
 def test_matches_direct_projection_regular_times_multivariate():
@@ -143,7 +206,7 @@ def test_robust_to_a_gross_outlier_unlike_the_gaussian_score():
         dirty = scorer.evaluate(scorer.precompute(y_outlier[:, None]), specs)
         return np.max(np.abs(dirty - clean)) / np.max(clean)
 
-    assert relative_change(L1TrendScore) < 10.0
+    assert relative_change(L1RankTrendScore) < 10.0
     assert relative_change(ContinuousLinearTrendScore) > 1e3
 
 
@@ -194,7 +257,7 @@ def test_null_rejection_rate_at_fixed_split_is_nominal(noise):
     X = draw((n, n_series))
     specs = np.array([[0, split, n]])
 
-    scorer = L1TrendScore().fit(X)
+    scorer = L1RankTrendScore().fit(X)
     scores = scorer.evaluate(scorer.precompute(X), specs)
 
     # 5% nominal, 300 series: a binomial standard error of about 0.013.
@@ -209,7 +272,7 @@ def test_detects_a_strong_kink_with_narrowest_selection():
     y = 0.02 * t + 0.5 * np.maximum(t - kink, 0) + rng.laplace(size=n)
 
     detector = SeededBinarySegmentation(
-        L1TrendScore(),
+        L1RankTrendScore(),
         selection_method="narrowest",
         min_subinterval_length=10,
         max_interval_length=100,
@@ -231,50 +294,78 @@ def _kink_series(rng, n, kink, slope_change, n_features=1):
 
 
 @pytest.mark.parametrize("seed", range(5))
-def test_refine_l1_trend_split_locates_a_strong_kink(seed):
+def test_lad_dual_of_a_strong_kink_matches_the_primal_program(seed):
+    # A strong kink makes the scaled data large. The dual simplex of HiGHS failed on
+    # such heavy-tailed series before the trend was removed from the objective.
+    rng = np.random.default_rng(seed)
+    n = 300
+    t = np.arange(n, dtype=float)
+    y = 3.0 * np.maximum(t - 150, 0) + rng.standard_t(3, size=n)
+    y_scaled = l1_module._scale_data(y)
+    times = l1_module._scale_times(t)
+    design = np.column_stack([np.ones(n), times, np.maximum(times - times[150], 0)])
+
+    d, sad = l1_module._lad_dual(y_scaled, design)
+
+    primal = linprog(
+        np.r_[np.zeros(3), np.ones(2 * n)],
+        A_eq=np.hstack([design, np.eye(n), -np.eye(n)]),
+        b_eq=y_scaled,
+        bounds=[(None, None)] * 3 + [(0, None)] * (2 * n),
+        method="highs-ipm",
+    )
+    assert sad == pytest.approx(primal.fun, rel=1e-6)
+    assert np.max(np.abs(design.T @ d)) < 1e-8
+    assert np.max(np.abs(d)) <= 1.0 + 1e-9
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_refine_laplace_trend_split_locates_a_strong_kink(seed):
     rng = np.random.default_rng(seed)
     X = _kink_series(rng, 100, 60, 0.5)
-    scorer = L1TrendScore().fit(X)
+    scorer = L1RankTrendScore().fit(X)
 
-    split = refine_l1_trend_split(scorer.precompute(X), 0, 100, 5)
+    split = refine_laplace_trend_split(scorer.precompute(X), 0, 100, 5)
 
     assert isinstance(split, int)
     assert abs(split - 60) <= 3
 
 
-def test_refine_l1_trend_split_uses_all_features_and_respects_the_eligible_range():
+def test_refine_laplace_trend_split_uses_all_features_and_respects_the_eligible_range():
     rng = np.random.default_rng(3)
     X = np.hstack([_kink_series(rng, 100, 40, 0.5), rng.laplace(size=(100, 1))])
-    cache = L1TrendScore().fit(X).precompute(X)
+    cache = L1RankTrendScore().fit(X).precompute(X)
 
-    assert abs(refine_l1_trend_split(cache, 0, 100, 5) - 40) <= 3
+    assert abs(refine_laplace_trend_split(cache, 0, 100, 5) - 40) <= 3
     # A kink outside the eligible range gives the nearest eligible split.
-    assert refine_l1_trend_split(cache, 0, 100, 50) == 50
+    assert refine_laplace_trend_split(cache, 0, 100, 50) == 50
     with pytest.raises(ValueError, match="too short"):
-        refine_l1_trend_split(cache, 0, 100, 51)
+        refine_laplace_trend_split(cache, 0, 100, 51)
 
 
-def test_refine_l1_trend_split_with_irregular_time_stamps():
+def test_refine_laplace_trend_split_with_irregular_time_stamps():
     rng = np.random.default_rng(4)
     n = 100
     times = np.cumsum(rng.uniform(0.5, 1.5, size=n))
     y = 0.5 * np.maximum(times - times[60], 0) + rng.laplace(size=n)
     X = np.column_stack([times, y])
-    scorer = L1TrendScore(time_col=0).fit(X)
+    scorer = L1RankTrendScore(time_col=0).fit(X)
 
-    assert abs(refine_l1_trend_split(scorer.precompute(X), 0, n, 5) - 60) <= 3
+    assert abs(refine_laplace_trend_split(scorer.precompute(X), 0, n, 5) - 60) <= 3
 
 
-def test_refine_l1_trend_split_of_constant_data_is_the_midpoint():
+def test_refine_laplace_trend_split_of_constant_data_is_the_midpoint():
     X = np.ones((40, 2))
-    cache = L1TrendScore().fit(X).precompute(X)
-    assert refine_l1_trend_split(cache, 0, 40, 5) == 20
+    cache = L1RankTrendScore().fit(X).precompute(X)
+    assert refine_laplace_trend_split(cache, 0, 40, 5) == 20
 
 
-def test_refine_l1_trend_split_number_of_linear_programs_is_logarithmic(monkeypatch):
+def test_refine_laplace_trend_split_number_of_linear_programs_is_logarithmic(
+    monkeypatch,
+):
     rng = np.random.default_rng(5)
     X = _kink_series(rng, 200, 120, 0.5)
-    cache = L1TrendScore().fit(X).precompute(X)
+    cache = L1RankTrendScore().fit(X).precompute(X)
 
     n_calls = 0
     original = l1_module._lad_dual
@@ -285,7 +376,7 @@ def test_refine_l1_trend_split_number_of_linear_programs_is_logarithmic(monkeypa
         return original(*args, **kwargs)
 
     monkeypatch.setattr(l1_module, "_lad_dual", counting_lad_dual)
-    refine_l1_trend_split(cache, 0, 200, 5)
+    refine_laplace_trend_split(cache, 0, 200, 5)
 
     # One fit of the null model, then a ternary search over 191 splits.
     assert n_calls <= 25
@@ -299,7 +390,7 @@ def test_refine_seeded_changepoints_gives_one_accurate_detection_of_a_strong_kin
     kink = 200
     X = _kink_series(rng, 400, kink, 0.5)
     detector = SeededBinarySegmentation(
-        L1TrendScore(),
+        L1RankTrendScore(),
         selection_method=selection_method,
         min_subinterval_length=10,
         max_interval_length=100,
@@ -321,7 +412,7 @@ def test_refine_seeded_changepoints_of_data_without_a_change_is_empty():
     rng = np.random.default_rng(9)
     X = rng.laplace(size=(400, 1))
     detector = SeededBinarySegmentation(
-        L1TrendScore(), min_subinterval_length=10, max_interval_length=100
+        L1RankTrendScore(), min_subinterval_length=10, max_interval_length=100
     ).fit(X)
 
     assert refine_seeded_changepoints(detector, X).size == 0

@@ -12,8 +12,8 @@ from skchange.detectors import (
 from skchange.interval_scorers import (
     CostTransientScore,
     GaussianCost,
+    L1RankTrendScore,
     L1Saving,
-    L1TrendScore,
     L2Cost,
     is_change_score,
     is_cost,
@@ -80,10 +80,10 @@ _SEEDED_BINSEG_INSTANCES = [
     *[
         SeededBinarySegmentation(
             change_score=scorer,
-            # The largest rank score of L1TrendScore is a biased location of a strong
-            # change, so greedy selection can report one change twice.
+            # The largest rank score of L1RankTrendScore is a biased location of a
+            # strong change, so greedy selection can report one change twice.
             selection_method=(
-                "narrowest" if isinstance(scorer, L1TrendScore) else "greedy"
+                "narrowest" if isinstance(scorer, L1RankTrendScore) else "greedy"
             ),
         )
         for scorer in INTERVAL_SCORER_TEST_INSTANCES

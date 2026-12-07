@@ -13,6 +13,7 @@ from skchange.interval_scorers._change_scores.continuous_linear_trend_score impo
 )
 from skchange.penalties import bic_penalty
 from skchange.types import ArrayLike
+from skchange.utils._numba import njit, numba_available
 from skchange.utils._param_validation import Interval, _fit_context
 from skchange.utils._tags import SkchangeTags
 from skchange.utils.validation import (
@@ -50,10 +51,15 @@ def _lad_dual(y_scaled: np.ndarray, design: np.ndarray) -> tuple[np.ndarray, flo
     least absolute deviations fit of ``y`` on ``design``, and ``d`` holds the signs
     of its residuals. Both are in the units of ``y_scaled``.
     """
+    # With Z'd = 0, y'd = (y - Z b)'d for any b. Subtracting the least squares fit
+    # leaves the program unchanged but removes the trend: without it, a strong kink
+    # makes y very large relative to its MAD scale, and HiGHS' dual simplex can fail
+    # with "numerical difficulties" on such data.
+    y_detrended = y_scaled - design @ np.linalg.lstsq(design, y_scaled, rcond=None)[0]
     # A simplex vertex has at most as many fractional entries as there are
     # equations. An interior-point solution would not be unique with ties.
     result = linprog(
-        -y_scaled,
+        -y_detrended,
         A_eq=design.T,
         b_eq=np.zeros(design.shape[1]),
         bounds=(-1.0, 1.0),
@@ -64,12 +70,218 @@ def _lad_dual(y_scaled: np.ndarray, design: np.ndarray) -> tuple[np.ndarray, flo
     return result.x, -result.fun
 
 
+@njit(cache=True)
+def _weighted_median_partner(t: np.ndarray, y: np.ndarray, a: int) -> int:
+    """Return the partner ``c`` of point ``a`` on the best line through ``a``.
+
+    The best slope through ``a`` is the weighted median of the slopes
+    ``(y_i - y_a) / (t_i - t_a)``, with weights ``|t_i - t_a|``; ``c`` is the point
+    that attains it.
+    """
+    n = t.size
+    slopes = np.empty(n - 1)
+    weights = np.empty(n - 1)
+    index = np.empty(n - 1, np.int64)
+    k = 0
+    for i in range(n):
+        if i != a:
+            dt = t[i] - t[a]
+            slopes[k] = (y[i] - y[a]) / dt
+            weights[k] = abs(dt)
+            index[k] = i
+            k += 1
+    order = np.argsort(slopes)
+    half = 0.5 * weights.sum()
+    cumulative = 0.0
+    for j in range(n - 1):
+        cumulative += weights[order[j]]
+        if cumulative >= half:
+            return index[order[j]]
+    return index[order[n - 2]]
+
+
+@njit(cache=True)
+def _tie_penalty(lam0, lam1, tau, tied, b0, b1):
+    """Dual objective of the minimum-norm completion of the tied dual entries."""
+    value = b0 * lam0 + b1 * lam1
+    for i in range(tau.size):
+        if tied[i]:
+            s = lam0 + lam1 * tau[i]
+            value -= 0.5 * s * s if abs(s) <= 1.0 else abs(s) - 0.5
+    return value
+
+
+@njit(cache=True)
+def _min_norm_tie_completion(t: np.ndarray, d: np.ndarray, tied: np.ndarray) -> bool:
+    """Fill ``d`` on the tied points with the minimum-norm valid dual entries.
+
+    The entries of ``d`` off the tied set hold residual signs. The tied entries must
+    satisfy ``sum(d) = 0`` and ``sum(t * d) = 0`` with ``|d_i| <= 1``. The shortest
+    such vector is ``clip(lam0 + lam1 * tau, -1, 1)``, where ``lam`` maximises a
+    concave function of two variables, found by damped Newton steps. If the
+    constraints are infeasible, which means the line is not a LAD fit, the
+    maximisation is unbounded and ``False`` is returned.
+    """
+    n = t.size
+    tau = (t - t.mean()) / t.std()
+    b0 = 0.0
+    b1 = 0.0
+    for i in range(n):
+        if not tied[i]:
+            b0 -= d[i]
+            b1 -= tau[i] * d[i]
+    lam0 = 0.0
+    lam1 = 0.0
+    value = _tie_penalty(lam0, lam1, tau, tied, b0, b1)
+    b_scale = 1.0 + abs(b0) + abs(b1)
+    for _ in range(100):
+        g0 = b0
+        g1 = b1
+        h00 = 0.0
+        h01 = 0.0
+        h11 = 0.0
+        for i in range(n):
+            if tied[i]:
+                s = lam0 + lam1 * tau[i]
+                x = min(1.0, max(-1.0, s))
+                g0 -= x
+                g1 -= tau[i] * x
+                if abs(s) < 1.0:
+                    h00 += 1.0
+                    h01 += tau[i]
+                    h11 += tau[i] * tau[i]
+        if max(abs(g0), abs(g1)) <= 1e-11 * b_scale:
+            for i in range(n):
+                if tied[i]:
+                    d[i] = min(1.0, max(-1.0, lam0 + lam1 * tau[i]))
+            return True
+        ridge = 1e-12 * (h00 + h11) + 1e-14
+        det = (h00 + ridge) * (h11 + ridge) - h01 * h01
+        step0 = ((h11 + ridge) * g0 - h01 * g1) / det
+        step1 = (-h01 * g0 + (h00 + ridge) * g1) / det
+        step = 1.0
+        improved = False
+        for _ in range(40):
+            new_value = _tie_penalty(
+                lam0 + step * step0, lam1 + step * step1, tau, tied, b0, b1
+            )
+            if new_value >= value:
+                improved = True
+                break
+            step *= 0.5
+        if not improved:
+            return False
+        lam0 += step * step0
+        lam1 += step * step1
+        value = _tie_penalty(lam0, lam1, tau, tied, b0, b1)
+        if abs(lam0) > 1e8 or abs(lam1) > 1e8:
+            return False
+    return False
+
+
+@njit(cache=True)
+def _lad_line_dual_kernel(t: np.ndarray, y: np.ndarray, d: np.ndarray) -> tuple:
+    """Fit the LAD line to ``y`` on strictly increasing ``t``, and fill its dual ``d``.
+
+    The LAD line passes through two data points. Starting from a pivot point, the
+    best line through it is found by a weighted median of slopes, and the pivot
+    alternates between the two points until the slope stops changing, or for at
+    most 50 steps (the pivot can cycle between equally good lines). Where the
+    iteration stops is not trusted: the line is accepted only if its dual vector is
+    valid, which proves it optimal.
+
+    The dual vector is the residual signs off the line. With exactly two points on
+    the line the two remaining entries are determined by ``sum(d) = 0`` and
+    ``sum(t * d) = 0``. They lie in ``[-1, 1]`` if and only if the line is optimal.
+    With more points on the line (ties), the dual is not unique and the minimum-norm
+    choice is used.
+
+    Returns
+    -------
+    certified : bool
+        Whether the line was shown to be a LAD fit and ``d`` a valid dual vector.
+        If ``False``, the caller must solve the linear program.
+    sad : float
+        Sum of absolute deviations of the line.
+    """
+    n = t.size
+    a = n // 2
+    c = _weighted_median_partner(t, y, a)
+    slope = (y[c] - y[a]) / (t[c] - t[a])
+    for _ in range(50):
+        c_next = _weighted_median_partner(t, y, c)
+        slope_next = (y[c_next] - y[c]) / (t[c_next] - t[c])
+        if c_next == a or abs(slope_next - slope) <= 1e-12 * max(1.0, abs(slope)):
+            if c_next != a:
+                a = c
+                c = c_next
+            break
+        a = c
+        c = c_next
+        slope = slope_next
+    slope = (y[c] - y[a]) / (t[c] - t[a])
+    intercept = y[a] - slope * t[a]
+
+    tol = 1e-9 * max(np.max(np.abs(y)), 1.0)
+    tied = np.zeros(n, np.bool_)
+    n_tied = 0
+    sad = 0.0
+    sum_d = 0.0
+    sum_td = 0.0
+    for i in range(n):
+        r = y[i] - intercept - slope * t[i]
+        sad += abs(r)
+        if abs(r) <= tol or i == a or i == c:
+            tied[i] = True
+            d[i] = 0.0
+            n_tied += 1
+        else:
+            d[i] = 1.0 if r > 0 else -1.0
+            sum_d += d[i]
+            sum_td += t[i] * d[i]
+    if n_tied > 2:
+        return _min_norm_tie_completion(t, d, tied), sad
+
+    d_a = (-sum_td + t[c] * sum_d) / (t[a] - t[c])
+    d_c = -sum_d - d_a
+    d[a] = d_a
+    d[c] = d_c
+    return abs(d_a) <= 1.0 + 1e-9 and abs(d_c) <= 1.0 + 1e-9, sad
+
+
+def _lad_null_fit(y_scaled: np.ndarray, times: np.ndarray) -> tuple[np.ndarray, float]:
+    """Dual vector and sum of absolute deviations of the LAD line fit.
+
+    Uses the compiled pivot kernel when it is available and can certify the fit, and
+    the linear program of :func:`_lad_dual` otherwise: without numba, for fewer than
+    four points or non-increasing times, and when the kernel does not converge to a
+    certified line. With ties the dual vector is not unique. The kernel returns the
+    one of minimum norm, and the linear program an arbitrary vertex.
+
+    Parameters
+    ----------
+    y_scaled : np.ndarray of shape (n,)
+        Data scaled by :func:`_scale_data`.
+    times : np.ndarray of shape (n,)
+        Time stamps scaled by :func:`_scale_times`.
+    """
+    if numba_available and y_scaled.size >= 4 and np.all(np.diff(times) > 0.0):
+        d = np.empty(y_scaled.size)
+        certified, sad = _lad_line_dual_kernel(times, y_scaled, d)
+        if certified:
+            return d, sad
+    return _lad_dual(y_scaled, np.column_stack([np.ones(y_scaled.size), times]))
+
+
 def _lad_dual_signs(y: np.ndarray, times: np.ndarray) -> np.ndarray:
-    """Solve the dual LAD linear program of an intercept-and-trend fit.
+    """Solve the dual LAD problem of an intercept-and-trend fit.
 
     Solves ``max y'd`` subject to ``Z'd = 0`` and ``-1 <= d_i <= 1``, with
     ``Z = [1, t]``. The solution is the vector of residual signs of the least
-    absolute deviations (LAD) fit, with at most two fractional entries.
+    absolute deviations (LAD) fit, except for the observations on the line.
+    Without ties, exactly two observations are on the line and their entries are
+    fractional. With ties the solution is not unique, and the minimum-norm one is
+    returned (see :func:`_lad_null_fit`).
 
     The solution is invariant to shifting and rescaling the data and to adding a
     line to it, so ``y`` and ``t`` are centred and scaled to keep the solver
@@ -91,8 +303,7 @@ def _lad_dual_signs(y: np.ndarray, times: np.ndarray) -> np.ndarray:
     if y_scaled is None:
         return np.zeros(y.size)
 
-    design = np.column_stack([np.ones(y.size), _scale_times(times)])
-    return _lad_dual(y_scaled, design)[0]
+    return _lad_null_fit(y_scaled, _scale_times(times))[0]
 
 
 def _ternary_search_min(f, lo: int, hi: int) -> int:
@@ -115,85 +326,12 @@ def _ternary_search_min(f, lo: int, hi: int) -> int:
             hi = m2
         else:
             lo = m1
+
     return min(range(lo, hi + 1), key=cached)
 
 
-class L1TrendScore(BaseChangeScore):
-    r"""Least absolute deviations rank score for a continuous change in slope.
-
-    A robust counterpart to :class:`ContinuousLinearTrendScore`. For an interval,
-    the model with a single straight line is fitted once by least absolute
-    deviations (LAD). Let :math:`\hat d` be the signs of its residuals, with the
-    at most two observations on the line given the fractional values that make the
-    LAD normal equations hold. The score for a kink at split :math:`p` is the
-    regression rank score
-
-    .. math::
-
-        RS(p) = \frac{(h_p^\top \hat d)^2}{\lVert \tilde h_p \rVert^2},
-
-    where :math:`h_p = (t - t_p)_+` is the kink regressor and :math:`\tilde h_p`
-    is :math:`h_p` with intercept and slope projected out. This is the formula of
-    :class:`ContinuousLinearTrendScore`, with the least squares residuals replaced
-    by their signs and the noise variance replaced by one.
-
-    Under no change, the score is asymptotically :math:`\chi^2_1` at a fixed split
-    for any i.i.d. noise with median zero. It is therefore invariant to the scale
-    of the data, needs no noise scale estimate, and is insensitive to the size of
-    outliers.
-
-    One linear program is solved per interval and feature. When consecutive rows
-    share ``start`` and ``end``, as in ``SeededBinarySegmentation``, all their
-    splits are scored after that single fit, in O(1) per split.
-
-    .. note::
-
-        The split with the largest score is not a consistent estimate of the
-        location of a strong change in slope. It is fine for detection. To locate
-        the changes, use :func:`refine_seeded_changepoints` on a fitted
-        :class:`SeededBinarySegmentation`, which relocates each selected change by
-        an exact LAD fit (see :func:`refine_l1_trend_split`).
-
-    Parameters
-    ----------
-    time_col : int or None, default=None
-        Column index to use as time stamps for calculating the piecewise linear
-        trends. If ``None``, time steps are assumed to be evenly spaced. The column
-        must be strictly monotonically increasing.
-
-        .. experimental::
-            Support for ``time_col`` is experimental and the API may change.
-
-    Notes
-    -----
-    Scores of several features are returned per column, and the penalty is
-    applied after aggregation by the detector, as for other change scores. The
-    default penalty is the BIC penalty of :class:`ContinuousLinearTrendScore`,
-    which is conservative for this score.
-
-    Evaluating rows that all have different intervals, as ``MovingWindow`` does,
-    solves one linear program per row and is slow.
-
-    References
-    ----------
-    .. [1] Gutenbrunner, C., Jurečková, J., Koenker, R., & Portnoy, S. (1993).
-       Tests of linear hypotheses based on regression rank scores. Journal of
-       Nonparametric Statistics, 2(4), 307-331.
-    .. [2] Koenker, R. (2005). Quantile Regression. Cambridge University Press.
-
-    Examples
-    --------
-    >>> import numpy as np
-    >>> from skchange.interval_scorers import L1TrendScore
-    >>> X = np.random.default_rng(0).laplace(size=(100, 2))
-    >>> scorer = L1TrendScore()
-    >>> scorer.fit(X)
-    L1TrendScore()
-    >>> cache = scorer.precompute(X)
-    >>> scores = scorer.evaluate(cache, np.array([[0, 25, 50], [50, 75, 100]]))
-    >>> scores.shape
-    (2, 2)
-    """
+class _LinearTrendLADScore(BaseChangeScore):
+    """Shared validation, time handling and tags of the LAD trend change scores."""
 
     _parameter_constraints: dict = {
         "time_col": [Interval(Integral, 0, None, closed="left"), None],
@@ -227,7 +365,8 @@ class L1TrendScore(BaseChangeScore):
 
         Returns
         -------
-        self : L1TrendScore
+        self :
+            Reference to self.
         """
         X = validate_data(self, X, ensure_2d=True, dtype=np.float64, reset=True)
 
@@ -263,6 +402,97 @@ class L1TrendScore(BaseChangeScore):
             times = np.arange(X.shape[0], dtype=np.float64)
 
         return {"X": data, "times": times}
+
+    def get_default_penalty(self) -> float:
+        """Get the default BIC penalty.
+
+        The model has 3 free parameters per value feature (intercept, slope, slope
+        change); a time column is not a feature.
+
+        Returns
+        -------
+        float
+        """
+        check_is_fitted(self)
+        return bic_penalty(self.n_samples_in_, 3 * len(self.value_cols_))
+
+
+class L1RankTrendScore(_LinearTrendLADScore):
+    r"""Least absolute deviations rank score for a continuous change in slope.
+
+    A robust counterpart to :class:`ContinuousLinearTrendScore`. For an interval,
+    the model with a single straight line is fitted once by least absolute
+    deviations (LAD). Let :math:`\hat d` be the signs of its residuals, with the
+    at most two observations on the line given the fractional values that make the
+    LAD normal equations hold. The score for a kink at split :math:`p` is the
+    regression rank score
+
+    .. math::
+
+        RS(p) = \frac{(h_p^\top \hat d)^2}{\lVert \tilde h_p \rVert^2},
+
+    where :math:`h_p = (t - t_p)_+` is the kink regressor and :math:`\tilde h_p`
+    is :math:`h_p` with intercept and slope projected out. This is the formula of
+    :class:`ContinuousLinearTrendScore`, with the least squares residuals replaced
+    by their signs and the noise variance replaced by one.
+
+    Under no change, the score is asymptotically :math:`\chi^2_1` at a fixed split
+    for any i.i.d. noise with median zero. It is therefore invariant to the scale
+    of the data, needs no noise scale estimate, and is insensitive to the size of
+    outliers.
+
+    One linear program is solved per interval and feature. When consecutive rows
+    share ``start`` and ``end``, as in ``SeededBinarySegmentation``, all their
+    splits are scored after that single fit, in O(1) per split.
+
+    .. note::
+
+        The split with the largest score is not a consistent estimate of the
+        location of a strong change in slope. It is fine for detection. To locate
+        the changes, use :func:`refine_seeded_changepoints` on a fitted
+        :class:`SeededBinarySegmentation`, which relocates each selected change by
+        an exact LAD fit (see :func:`refine_laplace_trend_split`).
+
+    Parameters
+    ----------
+    time_col : int or None, default=None
+        Column index to use as time stamps for calculating the piecewise linear
+        trends. If ``None``, time steps are assumed to be evenly spaced. The column
+        must be strictly monotonically increasing.
+
+        .. experimental::
+            Support for ``time_col`` is experimental and the API may change.
+
+    Notes
+    -----
+    Scores of several features are returned per column, and the penalty is
+    applied after aggregation by the detector, as for other change scores. The
+    default penalty is the BIC penalty of :class:`ContinuousLinearTrendScore`,
+    which is conservative for this score.
+
+    Evaluating rows that all have different intervals, as ``MovingWindow`` does,
+    solves one linear program per row and is slow.
+
+    References
+    ----------
+    .. [1] Gutenbrunner, C., Jurečková, J., Koenker, R., & Portnoy, S. (1993).
+       Tests of linear hypotheses based on regression rank scores. Journal of
+       Nonparametric Statistics, 2(4), 307-331.
+    .. [2] Koenker, R. (2005). Quantile Regression. Cambridge University Press.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from skchange.interval_scorers import L1RankTrendScore
+    >>> X = np.random.default_rng(0).laplace(size=(100, 2))
+    >>> scorer = L1RankTrendScore()
+    >>> scorer.fit(X)
+    L1RankTrendScore()
+    >>> cache = scorer.precompute(X)
+    >>> scores = scorer.evaluate(cache, np.array([[0, 25, 50], [50, 75, 100]]))
+    >>> scores.shape
+    (2, 2)
+    """
 
     def evaluate(self, cache: dict, interval_specs: ArrayLike) -> np.ndarray:
         """Evaluate the LAD rank score on intervals.
@@ -321,21 +551,8 @@ class L1TrendScore(BaseChangeScore):
 
         return scores
 
-    def get_default_penalty(self) -> float:
-        """Get the default BIC penalty.
 
-        The model has 3 free parameters per value feature (intercept, slope, slope
-        change); a time column is not a feature.
-
-        Returns
-        -------
-        float
-        """
-        check_is_fitted(self)
-        return bic_penalty(self.n_samples_in_, 3 * len(self.value_cols_))
-
-
-def refine_l1_trend_split(
+def refine_laplace_trend_split(
     cache: dict, start: int, end: int, min_segment_length: int
 ) -> int:
     r"""Locate a change in slope in one interval by the exact LAD fit with a kink.
@@ -350,7 +567,7 @@ def refine_l1_trend_split(
     is exact when the profile is unimodal. One linear program per feature and
     evaluated split is solved, about ``log(interval length)`` splits in total.
 
-    The split with the largest :class:`L1TrendScore` in an interval is not a
+    The split with the largest :class:`L1RankTrendScore` in an interval is not a
     consistent estimate of the location of a strong change in slope. This function
     is the more accurate, and more expensive, alternative. Use it for an interval
     that has already been selected, for example through
@@ -359,7 +576,7 @@ def refine_l1_trend_split(
     Parameters
     ----------
     cache : dict
-        Output from :meth:`L1TrendScore.precompute`.
+        Output from :meth:`L1RankTrendScore.precompute`.
     start : int
         Start of the interval.
     end : int
@@ -383,14 +600,13 @@ def refine_l1_trend_split(
 
     times = _scale_times(cache["times"][start:end])
     ones = np.ones(end - start)
-    null_design = np.column_stack([ones, times])
 
     features = []
     for j in range(cache["X"].shape[1]):
         y_scaled = _scale_data(cache["X"][start:end, j])
         if y_scaled is None:
             continue
-        sad_0 = _lad_dual(y_scaled, null_design)[1]
+        sad_0 = _lad_null_fit(y_scaled, times)[1]
         if sad_0 > 1e-12:
             features.append((y_scaled, sad_0))
     if len(features) == 0:
@@ -405,7 +621,7 @@ def refine_l1_trend_split(
 
 
 def refine_seeded_changepoints(
-    detector, X: ArrayLike, refine_split=refine_l1_trend_split
+    detector, X: ArrayLike, refine_split=refine_laplace_trend_split
 ) -> np.ndarray:
     """Select changepoints from a seeded binary segmentation, refining each split.
 
@@ -415,7 +631,7 @@ def refine_seeded_changepoints(
     raw maximiser of the scores, and the intervals containing the *refined* split
     are then removed. This prevents duplicate detections of one change when the
     raw maximiser of a long interval is biased, as it is for
-    :class:`L1TrendScore` and a strong change in slope.
+    :class:`L1RankTrendScore` and a strong change in slope.
 
     The detector is not modified, and the intervals and their scores, and hence
     which intervals are selected first, are those of ``predict_all``.
@@ -423,12 +639,12 @@ def refine_seeded_changepoints(
     Parameters
     ----------
     detector : SeededBinarySegmentation
-        A fitted detector whose ``change_score_`` is an :class:`L1TrendScore`, or
+        A fitted detector whose ``change_score_`` is an :class:`L1RankTrendScore`, or
         another score that works with ``refine_split``.
     X : array-like of shape (n_samples, n_features)
         Time series to analyse. Passed to ``detector.predict_all`` and to the
         ``precompute`` method of ``detector.change_score_``.
-    refine_split : callable, default=refine_l1_trend_split
+    refine_split : callable, default=refine_laplace_trend_split
         Called as ``refine_split(cache, start, end, min_segment_length)`` with the
         output of ``detector.change_score_.precompute(X)``. Must return a split in
         ``[start + min_segment_length, end - min_segment_length]``.
@@ -461,4 +677,5 @@ def refine_seeded_changepoints(
         cpts.append(cpt)
         remaining[(cpt >= starts) & (cpt < ends)] = 0.0
         remaining[i] = 0.0  # Guarantees progress even for a split outside the interval.
+
     return np.unique(np.array(cpts, dtype=np.intp))
